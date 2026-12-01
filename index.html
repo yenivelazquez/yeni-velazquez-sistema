@@ -1019,14 +1019,19 @@ function withTimeout(promise, ms){
 
 async function sbSelectAll(table){
   if(!supabaseClient) return null;
-  try{
-    const { data, error } = await withTimeout(supabaseClient.rpc('secure_select_all', { secret: APP_SECRET, tbl: table }), 15000);
-    if(error){ console.error(`Error trayendo ${table}`, error); return null; } // null = falló, no "está vacía"
-    return data || [];
-  }catch(e){
-    console.error(`Error de red trayendo ${table}`, e);
-    return null;
+  // Dos intentos: con conexión lenta (celular, datos móviles) un primer intento
+  // puede agotar el tiempo aunque el servidor esté bien.
+  for(let attempt = 1; attempt <= 2; attempt++){
+    try{
+      const { data, error } = await withTimeout(supabaseClient.rpc('secure_select_all', { secret: APP_SECRET, tbl: table }), attempt===1 ? 20000 : 35000);
+      if(error){ console.error(`Error trayendo ${table}`, error); if(attempt===2) return null; continue; } // null = falló, no "está vacía"
+      return data || [];
+    }catch(e){
+      console.error(`Error de red trayendo ${table} (intento ${attempt})`, e);
+      if(attempt===2) return null;
+    }
   }
+  return null;
 }
 async function sbUpsert(table, rowData){
   if(!supabaseClient) return;
@@ -1164,10 +1169,14 @@ async function loadDB(){
     return;
   }
   try{
-    const [clientsRows, staffRows, refRows, diagRows, apptRows, catalogRows, expenseRows, bannerRows, checklistRows, checklistEncargadaRows, benefitRows, settingsRows, auditRows] = await Promise.all([
-      sbSelectAll('clients'), sbSelectAll('staff'), sbSelectAll('referral_codes'), sbSelectAll('diagnoses'),
+    // Primero lo liviano y crítico para poder iniciar sesión (equipo y
+    // configuración); recién después las tablas pesadas. Así, si la conexión
+    // es lenta, las tablas grandes no le "roban" el ancho de banda al login.
+    const [staffRows, settingsRows] = await Promise.all([sbSelectAll('staff'), sbSelectAll('settings')]);
+    const [clientsRows, refRows, diagRows, apptRows, catalogRows, expenseRows, bannerRows, checklistRows, checklistEncargadaRows, benefitRows, auditRows] = await Promise.all([
+      sbSelectAll('clients'), sbSelectAll('referral_codes'), sbSelectAll('diagnoses'),
       sbSelectAll('appointments'), sbSelectAll('treatment_catalog'), sbSelectAll('expenses'), sbSelectAll('banners'),
-      sbSelectAll('checklists'), sbSelectAll('checklist_encargada'), sbSelectAll('benefit_types'), sbSelectAll('settings'), sbSelectAll('audit_log'),
+      sbSelectAll('checklists'), sbSelectAll('checklist_encargada'), sbSelectAll('benefit_types'), sbSelectAll('audit_log'),
     ]);
 
     // "null" en cualquiera de estas listas significa que ESA tabla puntual
@@ -1311,7 +1320,7 @@ const clientRepository = {
 const staffRepository = {
   getAll: () => Object.values(DB.staff),
   getById: (id) => DB.staff[id] || null,
-  getByEmail: (email) => Object.values(DB.staff).find(s => s.email.toLowerCase() === (email||'').toLowerCase()) || null,
+  getByEmail: (email) => Object.values(DB.staff).find(s => (s.email||'').trim().toLowerCase() === (email||'').trim().toLowerCase()) || null,
   create: async (data) => {
     const id = uid();
     DB.staff[id] = { id, status:'invited', passwordSet:false, password:null, invitedAt: nowIso(), activatedAt:null, lastLogin:null, ...data };
@@ -5585,7 +5594,15 @@ function handleAction(action, el){
   if(action==='submitStaffEmail'){
     const email = document.getElementById('staffEmailInput').value.trim();
     const staff = staffRepository.getByEmail(email);
-    if(!staff){ state.errors.staff = 'No encontramos una cuenta con ese correo.'; render(); return; }
+    if(!staff){
+      if(Object.keys(DB.staff||{}).length === 0){
+        state.errors.staff = 'No se pudo cargar la lista del equipo (problema de conexión). Esperá unos segundos, revisá tu internet y volvé a tocar Continuar.';
+        render();
+        loadDB().then(()=>render()).catch(()=>{});
+        return;
+      }
+      state.errors.staff = 'No encontramos una cuenta con ese correo.'; render(); return;
+    }
     if(staff.status === 'suspended'){ state.errors.staff = 'Esta cuenta está suspendida. Hablá con la propietaria del salón.'; render(); return; }
     if(staff.status === 'inactive'){ state.errors.staff = 'Esta cuenta no está habilitada.'; render(); return; }
     state.errors = {};
